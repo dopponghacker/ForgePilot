@@ -218,6 +218,23 @@ class ServiceTests(unittest.TestCase):
         _, current = self.call("GET", "/_test/export")
         self.assertEqual(current["state"], baseline["state"])
 
+    def test_import_rejects_forged_idempotency_refusal_atomically(self):
+        self.reset()
+        _, baseline = self.call("GET", "/_test/export")
+        state = copy.deepcopy(baseline["state"])
+        release = {"package": "libz", "version": "1.0.0", "day": 0}
+        state["idempotency"]["feed\0k"] = {
+            "hash": hashlib.sha256(b"POST\0/releases\0" + app.json_bytes(release)).hexdigest(),
+            "status": 409,
+            "body": {"error": {"code": "stale_time", "message": "The request day is earlier than the highest accepted day."}},
+            "request": {"method": "POST", "path": "/releases", "body": release},
+        }
+        forged = {"state": state, "sha256": hashlib.sha256(app.json_bytes(state)).hexdigest()}
+
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, current = self.call("GET", "/_test/export")
+        self.assertEqual(current["state"], baseline["state"])
+
     def test_import_accepts_service_idempotency_records(self):
         self.reset()
         self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-token", "valid-r1")[0], 201)

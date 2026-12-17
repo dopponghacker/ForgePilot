@@ -333,7 +333,10 @@ class Handler(BaseHTTPRequestHandler):
                 if status in (200, 201) and isinstance(body, dict) and isinstance(body.get("day"), int) and not isinstance(body.get("day"), bool):
                     state["day"] = max(state["day"], body["day"])
                 if idem_key:
-                    state["idempotency"][idem_key] = {"hash": req_hash, "status": status, "body": response}
+                    state["idempotency"][idem_key] = {
+                        "hash": req_hash, "status": status, "body": response,
+                        "request": {"method": method, "path": path, "body": body},
+                    }
                 reply = (status, response)
         self.respond(*reply)
 
@@ -698,13 +701,29 @@ def validate_export_state(st):
             caller, _, request_key = idem_key.partition("\0")
             if not request_key or (caller not in ("feed", "scanner", "ops") and not caller.startswith("team:")): err_validation()
             if caller.startswith("team:") and caller[5:] not in st["teams"]: err_validation()
-            if not isinstance(rec, dict) or set(rec) != {"hash", "status", "body"} or not isinstance(rec["hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
+            if not isinstance(rec, dict) or set(rec) != {"hash", "status", "body", "request"} or not isinstance(rec["hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
             status = integer(rec["status"], 100, 599)
             response = rec["body"]
             if not isinstance(response, dict): err_validation()
+            request = rec["request"]
+            if not isinstance(request, dict) or set(request) != {"method", "path", "body"} or request["method"] != "POST" or not isinstance(request["path"], str) or not isinstance(request["body"], dict): err_validation()
+            route, path_ids, allowed, mutating = Handler.route(None, request["path"], request["method"])
+            role = caller.split(":", 1)[0]
+            if route is None or not mutating or role not in allowed or rec["hash"] != idempotency_hash(request["method"], request["path"], request["body"]): err_validation()
+            Handler.validate_body(None, route, request["body"])
             if status >= 400:
                 if set(response) != {"error"} or not isinstance(response["error"], dict) or set(response["error"]) != {"code", "message"} or not isinstance(response["error"]["code"], str) or not isinstance(response["error"]["message"], str): err_validation()
-                continue
+                try:
+                    Handler.mutate(None, route, caller, path_ids, request["body"], st)
+                except ApiError as e:
+                    if (e.status, {"error": {"code": e.code, "message": e.message}}) == (status, response):
+                        continue
+                    err_validation()
+                if route == "scan" and response["error"]["code"] == "unknown_release":
+                    missing = any(not any(r["package"] == x["package"] and r["version"] == x["version"] for r in st["releases"]) for x in request["body"]["packages"])
+                    if missing:
+                        continue
+                err_validation()
             if status == 201 and set(response) == {"release"}:
                 release = response["release"]
                 if not isinstance(release, dict) or set(release) != {"package", "version", "day"}: err_validation()

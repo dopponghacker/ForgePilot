@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\ForgePilot\\final-submission",
+  "sessions": 3,
+  "models": {
+    "gpt-6-luna": {
+      "input": 5400239,
+      "cache_write": 0,
+      "cache_read": 284998428,
+      "output": 1047476,
+      "first": "2026-12-17T15:52:05.985Z",
+      "last": "2026-12-17T21:30:38.608Z",
+      "sessions": 3
+    }
+  }
+}

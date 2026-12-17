@@ -623,12 +623,14 @@ def validate_export_state(st):
                 if set(hist) != {"day", "criticality", "windows"}: err_validation()
                 integer(hist["day"], 0); integer(hist["criticality"], 1, 5); windows_valid(hist["windows"])
         releases = set()
+        release_days = {}
         for r in st["releases"]:
             if not isinstance(r, dict) or set(r) != {"package", "version", "day"}: err_validation()
             named(r["package"], NAME_RE); version(r["version"]); integer(r["day"], 0)
             k = (r["package"], r["version"])
             if k in releases: err_validation()
             releases.add(k)
+            release_days[k] = r["day"]
         for aid, a in st["advisories"].items():
             named(aid, ID_RE)
             if aid in ids or not isinstance(a, dict) or set(a) != {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}: err_validation()
@@ -643,11 +645,33 @@ def validate_export_state(st):
                 if lo is not None: version(lo)
                 if hi is not None: version(hi)
                 if lo is not None and hi is not None and version(lo) >= version(hi): err_validation()
+        exposure_history, active_pairs = {}, set()
         for e in st["exposures"]:
-            if set(e) != {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"}: err_validation()
-            if e["deployment_id"] not in st["deployments"] or e["advisory_id"] not in st["advisories"]: err_validation()
-            named(e["package"], NAME_RE); version(e["version"]); integer(e["opened_day"], 0); integer(e["fix_by"], e["opened_day"])
-            if e["closed_day"] is not None: integer(e["closed_day"], e["opened_day"])
+            if not isinstance(e, dict) or set(e) != {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by", "closed_day"}: err_validation()
+            did, aid = e["deployment_id"], e["advisory_id"]
+            if did not in st["deployments"] or aid not in st["advisories"]: err_validation()
+            dep, advisory = st["deployments"][did], st["advisories"][aid]
+            named(e["package"], NAME_RE); version(e["version"])
+            opened = integer(e["opened_day"], 0, st["day"])
+            fix_by = integer(e["fix_by"], opened)
+            if e["package"] != advisory["package"] or not inside(e["version"], advisory["ranges"]): err_validation()
+            if opened < advisory["published_day"] or fix_by != opened + severity_days(advisory["severity"]): err_validation()
+            if release_days.get((e["package"], e["version"]), st["day"] + 1) > opened: err_validation()
+            if e["closed_day"] is not None: integer(e["closed_day"], opened, st["day"])
+            pair = (did, aid)
+            prior = exposure_history.get(pair)
+            if prior is not None and (prior["closed_day"] is None or prior["closed_day"] > opened): err_validation()
+            exposure_history[pair] = e
+            if e["closed_day"] is None:
+                if pair in active_pairs or dep["packages"].get(advisory["package"]) != e["version"]: err_validation()
+                active_pairs.add(pair)
+        expected_active = set()
+        for did, dep in st["deployments"].items():
+            for aid, advisory in st["advisories"].items():
+                current = dep["packages"].get(advisory["package"])
+                if current is not None and inside(current, advisory["ranges"]):
+                    expected_active.add((did, aid))
+        if active_pairs != expected_active: err_validation()
         for d, p in st["plans"].items():
             integer(int(d), 0)
             if not isinstance(p, dict) or set(p) != {"day", "slots", "upgrades"} or p["day"] != int(d): err_validation()

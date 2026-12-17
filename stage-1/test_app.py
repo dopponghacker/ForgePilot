@@ -103,6 +103,31 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/_test/import", exported)[0], 422)
         self.assertEqual(self.call("GET", "/deployments/d1", token="team-token")[0], 200)
 
+    def test_import_rejects_inconsistent_exposures_atomically(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 6}, "feed-token", "ir1")[0], 201)
+        advisory = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}], "severity": 75, "likelihood": 120, "day": 6}
+        self.assertEqual(self.call("POST", "/advisories", advisory, "feed-token", "ia1")[0], 201)
+        scan = {"day": 6, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "is1")[0], 200)
+
+        def tampered_export(field, value):
+            _, exported_state = self.call("GET", "/_test/export")
+            exported_state["state"]["exposures"][0][field] = value
+            exported_state["sha256"] = hashlib.sha256(app.json_bytes(exported_state["state"])).hexdigest()
+            return exported_state
+
+        for field, value in (("package", "ghost"), ("version", "2.0.0"), ("fix_by", 37), ("opened_day", 5)):
+            with self.subTest(field=field):
+                payload = tampered_export(field, value)
+                self.assertEqual(self.call("POST", "/_test/import", payload)[0], 422)
+                _, actual = self.call("GET", "/exposures", token="team-token")
+                exposure = actual["exposures"][0]
+                self.assertEqual(exposure["package"], "libz")
+                self.assertEqual(exposure["version"], "1.0.0")
+                self.assertEqual(exposure["fix_by"], 36)
+                self.assertEqual(exposure["opened_day"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

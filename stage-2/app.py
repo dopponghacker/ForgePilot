@@ -828,6 +828,86 @@ def convert_stage1_state(old):
     return st
 
 
+def cached_response_matches(expected, recorded, route, request):
+    if expected == recorded:
+        return True
+    body = request.get("body", {})
+    if route in ("release", "advisory", "exploit") and "ecosystem" not in body:
+        legacy = deepcopy(expected)
+        key = "release" if route == "release" else "advisory"
+        if isinstance(legacy.get(key), dict):
+            legacy[key].pop("ecosystem", None)
+        return legacy == recorded
+    if route == "scan" and all("ecosystem" not in item for item in body.get("packages", [])):
+        legacy = deepcopy(expected)
+        deployment = legacy.get("deployment")
+        if isinstance(deployment, dict) and isinstance(deployment.get("packages"), list):
+            for package in deployment["packages"]:
+                package.pop("ecosystem", None)
+        return legacy == recorded
+    if route == "plan":
+        legacy = deepcopy(expected)
+        plan = legacy.get("plan")
+        if isinstance(plan, dict) and isinstance(plan.get("upgrades"), list):
+            for upgrade in plan["upgrades"]:
+                upgrade.pop("ecosystem", None)
+        return legacy == recorded
+    if route == "change":
+        legacy = deepcopy(expected)
+        deployment = legacy.get("deployment")
+        if isinstance(deployment, dict) and isinstance(deployment.get("packages"), list):
+            for package in deployment["packages"]:
+                package.pop("ecosystem", None)
+        return legacy == recorded
+    return False
+
+
+def replay_import_history(st, records):
+    """Rebuild operation-dependent state and responses from the ordered request log."""
+    replay = fresh_state()
+    replay["teams"] = deepcopy(st["teams"])
+    replay["role_tokens"] = deepcopy(st["role_tokens"])
+    replay["used_tokens"] = deepcopy(st["used_tokens"])
+    for did, dep in st["deployments"].items():
+        initial = deepcopy(dep["history"][0])
+        replay["deployments"][did] = {
+            "deployment_id": did,
+            "team_id": dep["team_id"],
+            "criticality": initial["criticality"],
+            "windows": initial["windows"],
+            "packages": {},
+            "last_scan_day": None,
+            "history": [initial],
+        }
+
+    for sequence, (idem_key, record) in enumerate(records, 1):
+        request = record["request"]
+        route, ids, _, _ = Handler.route(None, request["path"], "POST")
+        caller = idem_key.partition("\0")[0]
+        day = request["body"].get("day")
+        if route == "tokens":
+            status, response = record["status"], record["body"]
+        else:
+            trial = deepcopy(replay)
+            try:
+                status, response = Handler.mutate(None, route, caller, ids, request["body"], trial)
+            except ApiError as error:
+                status, response = error.status, {"error": {"code": error.code, "message": error.message}}
+            if (status, response) != (record["status"], record["body"]):
+                if status != record["status"] or not cached_response_matches(response, record["body"], route, request):
+                    err_validation()
+            if status in (200, 201):
+                replay = trial
+        replay["sequence"] = sequence
+        if status in (200, 201) and isinstance(day, int) and not isinstance(day, bool):
+            replay["day"] = max(replay["day"], day)
+
+    for name in ("day", "teams", "deployments", "role_tokens", "releases", "advisories",
+                 "exposures", "plans", "used_tokens", "sequence", "yanks", "freezes"):
+        if replay[name] != st[name]:
+            err_validation()
+
+
 def validate_export_state(st):
     """Validate an exported Stage 2 state before the atomic store replacement."""
     try:
@@ -983,18 +1063,19 @@ def validate_export_state(st):
                 continue
             if route == "release":
                 eco = ecosystem(req["body"].get("ecosystem")); expected_rel = {"ecosystem": eco, "package": req["body"]["package"], "version": req["body"]["version"], "day": reqday}
-                if status != 201 or response.get("release") != expected_rel or not has_release(eco, expected_rel["package"], expected_rel["version"]): err_validation()
+                if status != 201 or not cached_response_matches({"release": expected_rel}, response, route, req) or not has_release(eco, expected_rel["package"], expected_rel["version"]): err_validation()
             elif route == "advisory":
                 aid = req["body"]["advisory_id"]
                 expected_adv = dict(st["advisories"].get(aid, {}), exploited_day=None)
                 rb = req["body"]; eco = ecosystem(rb.get("ecosystem"))
-                if status != 201 or response.get("advisory") != expected_adv or expected_adv.get("ecosystem") != eco or expected_adv.get("package") != rb["package"] or expected_adv.get("ranges") != rb["ranges"] or expected_adv.get("severity") != rb["severity"] or expected_adv.get("likelihood") != rb["likelihood"] or expected_adv.get("published_day") != reqday: err_validation()
+                if status != 201 or not cached_response_matches({"advisory": expected_adv}, response, route, req) or expected_adv.get("ecosystem") != eco or expected_adv.get("package") != rb["package"] or expected_adv.get("ranges") != rb["ranges"] or expected_adv.get("severity") != rb["severity"] or expected_adv.get("likelihood") != rb["likelihood"] or expected_adv.get("published_day") != reqday: err_validation()
             elif route == "exploit":
                 aid = ids["advisory_id"]
-                if status != 200 or response.get("advisory") != st["advisories"].get(aid) or response["advisory"].get("exploited_day") != reqday: err_validation()
+                if status != 200 or not cached_response_matches({"advisory": st["advisories"].get(aid)}, response, route, req) or response.get("advisory", {}).get("exploited_day") != reqday: err_validation()
             elif route == "plan":
                 plan = response.get("plan")
-                if status != 201 or plan != st["plans"].get(str(reqday)) or plan.get("slots") != req["body"]["slots"]: err_validation()
+                expected_plan = st["plans"].get(str(reqday))
+                if status != 201 or not cached_response_matches({"plan": expected_plan}, response, route, req) or plan.get("slots") != req["body"]["slots"]: err_validation()
             elif route == "yank":
                 eco = ecosystem(req["body"].get("ecosystem")); y = response.get("yank")
                 expected_y = next((y for y in st["yanks"] if y["ecosystem"] == eco and y["package"] == req["body"]["package"] and y["day"] == reqday and version(y["version"], eco) == version(req["body"]["version"], eco)), None)
@@ -1016,13 +1097,15 @@ def validate_export_state(st):
                 expected_pkgs = []
                 if route == "scan":
                     expected_pkgs = sorted(({"ecosystem": ecosystem(x.get("ecosystem")), "package": x["package"], "version": x["version"]} for x in req["body"]["packages"]), key=lambda x: (x["ecosystem"], x["package"]))
-                    if view["packages"] != expected_pkgs: err_validation()
+                    legacy_pkgs = [{"package": x["package"], "version": x["version"]} for x in expected_pkgs]
+                    if view["packages"] != expected_pkgs and not (all("ecosystem" not in x for x in req["body"]["packages"]) and view["packages"] == legacy_pkgs): err_validation()
                     if any(not release_by(x["ecosystem"], x["package"], x["version"], reqday) for x in expected_pkgs): err_validation()
                 if not any(h["criticality"] == view.get("criticality") and h["windows"] == view.get("windows") for h in dep["history"]): err_validation()
                 if route == "change":
                     changes = [h for h in dep["history"] if h["day"] == reqday]
                     if not any(("criticality" not in req["body"] or h["criticality"] == req["body"]["criticality"]) and ("windows" not in req["body"] or h["windows"] == req["body"]["windows"]) and h["criticality"] == view["criticality"] and h["windows"] == view["windows"] for h in changes): err_validation()
         if accepted != day: err_validation()
+        replay_import_history(st, records)
     except ApiError:
         raise
     except Exception:

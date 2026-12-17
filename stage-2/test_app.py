@@ -198,6 +198,11 @@ class ServiceTests(unittest.TestCase):
             _, exposure = self.call("GET", "/exposures", token="team-token")
             self.assertEqual(exposure["exposures"][0]["ecosystem"], "plain")
             self.assertEqual(self.call("POST", "/plans", plan_request, "ops-token", "p1"), plan)
+            _, stage2_export = self.call("GET", "/_test/export")
+            self.reset()
+            self.assertEqual(self.call("POST", "/_test/import", stage2_export)[0], 204)
+            self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "s1"), legacy_call("POST", "/deployments/d1/scans", scan, "scanner-token", "s1"))
+            self.assertEqual(self.call("POST", "/plans", plan_request, "ops-token", "p1"), plan)
         finally:
             if server is not None:
                 server.shutdown(); server.server_close()
@@ -241,6 +246,34 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/plans", plan_request, "ops-token", "p1"), first_plan)
         _, after = self.call("GET", "/exposures", token="ops-token")
         self.assertEqual(after, before)
+
+    def test_stage2_import_rejects_packages_without_a_successful_scan_atomically(self):
+        self.reset()
+        self.assertEqual(self.release("plain", "ghost", "1.0.0", "valid-ghost-release")[0], 201)
+        _, original = self.call("GET", "/_test/export")
+        forged = json.loads(json.dumps(original))
+        forged["state"]["deployments"]["d1"]["packages"] = {"plain\0ghost": "1.0.0"}
+        forged["sha256"] = hashlib.sha256(app.json_bytes(forged["state"])).hexdigest()
+
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, after = self.call("GET", "/_test/export")
+        self.assertEqual(after["state"], original["state"])
+
+    def test_stage2_import_rejects_plan_upgrade_for_unscanned_unexposed_package_atomically(self):
+        self.reset()
+        self.assertEqual(self.release("plain", "ghost", "1.0.0", "valid-ghost-release")[0], 201)
+        request = {"day": 0, "slots": 1}
+        self.assertEqual(self.call("POST", "/plans", request, "ops-token", "plan-key")[0], 201)
+        _, original = self.call("GET", "/_test/export")
+        forged = json.loads(json.dumps(original))
+        upgrade = {"deployment_id": "d1", "ecosystem": "plain", "package": "ghost", "version": "1.0.0"}
+        forged["state"]["plans"]["0"]["upgrades"] = [upgrade]
+        forged["state"]["idempotency"]["ops\0plan-key"]["body"]["plan"]["upgrades"] = [upgrade]
+        forged["sha256"] = hashlib.sha256(app.json_bytes(forged["state"])).hexdigest()
+
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, after = self.call("GET", "/_test/export")
+        self.assertEqual(after["state"], original["state"])
 
     def test_idempotency_persists_and_accepts_omitted_plain_ecosystem(self):
         self.reset()

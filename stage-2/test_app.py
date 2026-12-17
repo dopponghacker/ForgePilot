@@ -275,6 +275,29 @@ class ServiceTests(unittest.TestCase):
         _, after = self.call("GET", "/_test/export")
         self.assertEqual(after["state"], original["state"])
 
+    def test_stage2_import_rejects_token_request_history_that_does_not_derive_authorization_atomically(self):
+        self.reset()
+        request = {"role": "feed", "token": "new-feed-token", "day": 0}
+        self.assertEqual(self.call("POST", "/tokens", request, "ops-token", "token-issue")[0], 200)
+        _, original = self.call("GET", "/_test/export")
+        forged = json.loads(json.dumps(original))
+        record = forged["state"]["idempotency"]["ops\0token-issue"]
+        record["request"]["body"]["token"] = "forged-feed-token"
+        record["hash"] = app.idempotency_hash("POST", record["request"]["path"], record["request"]["body"])
+        forged["state"]["used_tokens"].append("forged-feed-token")
+        forged["sha256"] = hashlib.sha256(app.json_bytes(forged["state"])).hexdigest()
+
+        self.reset()
+        _, before = self.call("GET", "/_test/export")
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, after = self.call("GET", "/_test/export")
+        self.assertEqual(after["state"], before["state"])
+        body = {"package": "ghost", "version": "1.0.0", "day": 0}
+        self.assertEqual(self.call("POST", "/releases", body, "forged-feed-token", "forged-feed")[0], 401)
+        self.assertEqual(self.call("POST", "/_test/import", original)[0], 204)
+        self.assertEqual(self.call("POST", "/tokens", request, "ops-token", "token-issue"), (200, {"token": {"team_id": "feed", "day": 0}}))
+        self.assertEqual(self.call("POST", "/releases", body, "new-feed-token", "valid-feed")[0], 201)
+
     def test_idempotency_persists_and_accepts_omitted_plain_ecosystem(self):
         self.reset()
         body = {"package": "libz", "version": "1.0.0", "day": 0}

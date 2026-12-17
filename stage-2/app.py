@@ -866,8 +866,48 @@ def replay_import_history(st, records):
     """Rebuild operation-dependent state and responses from the ordered request log."""
     replay = fresh_state()
     replay["teams"] = deepcopy(st["teams"])
-    replay["role_tokens"] = deepcopy(st["role_tokens"])
-    replay["used_tokens"] = deepcopy(st["used_tokens"])
+    # Token issuance is stateful too. Recover the initial token set by removing
+    # every successful issuance from used_tokens, then seed unmodified targets
+    # from their final values and assign the remaining initial tokens to targets
+    # whose token was rotated. Replaying /tokens will then prove both the final
+    # authorization map and the complete used-token history.
+    targets = {"role:" + role: token for role, token in st["role_tokens"].items()}
+    targets.update({"team:" + tid: record["token"] for tid, record in st["teams"].items()})
+    issued_by_target = {}
+    issued_tokens = []
+    for _, record in records:
+        request = record["request"]
+        route, _, _, _ = Handler.route(None, request["path"], "POST")
+        if route != "tokens" or record["status"] != 200:
+            continue
+        body = request["body"]
+        selector = next(k for k in ("team_id", "role", "feed", "scanner") if k in body)
+        target = body[selector] if selector in ("team_id", "role") else selector
+        target = ("team:" + target) if selector == "team_id" else ("role:" + target)
+        issued_by_target.setdefault(target, []).append(body["token"])
+        issued_tokens.append(body["token"])
+    if len(issued_tokens) != len(set(issued_tokens)):
+        err_validation()
+    initial_tokens = set(st["used_tokens"]) - set(issued_tokens)
+    if len(initial_tokens) != len(targets):
+        err_validation()
+    rotated = set(issued_by_target)
+    for target, current in targets.items():
+        if target in rotated:
+            if issued_by_target[target][-1] != current:
+                err_validation()
+        else:
+            if current not in initial_tokens:
+                err_validation()
+            initial_tokens.remove(current)
+    if len(initial_tokens) != len(rotated):
+        err_validation()
+    for target, token in zip(sorted(rotated), sorted(initial_tokens)):
+        targets[target] = token
+    replay["role_tokens"] = {role: targets["role:" + role] for role in st["role_tokens"]}
+    for tid in replay["teams"]:
+        replay["teams"][tid]["token"] = targets["team:" + tid]
+    replay["used_tokens"] = sorted(set(st["used_tokens"]) - set(issued_tokens))
     for did, dep in st["deployments"].items():
         initial = deepcopy(dep["history"][0])
         replay["deployments"][did] = {
@@ -885,19 +925,16 @@ def replay_import_history(st, records):
         route, ids, _, _ = Handler.route(None, request["path"], "POST")
         caller = idem_key.partition("\0")[0]
         day = request["body"].get("day")
-        if route == "tokens":
-            status, response = record["status"], record["body"]
-        else:
-            trial = deepcopy(replay)
-            try:
-                status, response = Handler.mutate(None, route, caller, ids, request["body"], trial)
-            except ApiError as error:
-                status, response = error.status, {"error": {"code": error.code, "message": error.message}}
-            if (status, response) != (record["status"], record["body"]):
-                if status != record["status"] or not cached_response_matches(response, record["body"], route, request):
-                    err_validation()
-            if status in (200, 201):
-                replay = trial
+        trial = deepcopy(replay)
+        try:
+            status, response = Handler.mutate(None, route, caller, ids, request["body"], trial)
+        except ApiError as error:
+            status, response = error.status, {"error": {"code": error.code, "message": error.message}}
+        if (status, response) != (record["status"], record["body"]):
+            if status != record["status"] or not cached_response_matches(response, record["body"], route, request):
+                err_validation()
+        if status in (200, 201):
+            replay = trial
         replay["sequence"] = sequence
         if status in (200, 201) and isinstance(day, int) and not isinstance(day, bool):
             replay["day"] = max(replay["day"], day)

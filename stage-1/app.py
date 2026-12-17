@@ -68,6 +68,10 @@ def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def idempotency_hash(method, path, body):
+    return hashlib.sha256(method.encode() + b"\0" + path.encode() + b"\0" + json_bytes(body)).hexdigest()
+
+
 def fresh_state():
     return {"format": 1, "day": 0, "teams": {}, "deployments": {}, "role_tokens": {},
             "used_tokens": [], "releases": [], "advisories": {}, "exposures": [],
@@ -311,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             self.read_route(route, caller, path_ids, parsed.query)
             return
         key = require_keys_header(self.headers) if route not in ("reset",) else None
-        req_hash = hashlib.sha256(method.encode()+b"\0"+path.encode()+b"\0"+json_bytes(body)).hexdigest()
+        req_hash = idempotency_hash(method, path, body)
         reply = None
         with STORE.transaction(True) as tx:
             state = tx.state
@@ -689,9 +693,91 @@ def validate_export_state(st):
             if not isinstance(p, dict) or set(p) != {"day", "slots", "upgrades"} or p["day"] != int(d): err_validation()
             integer(p["slots"], 0, 1000)
             if not isinstance(p["upgrades"], list) or len(p["upgrades"]) > p["slots"]: err_validation()
-        for rec in st["idempotency"].values():
-            if not isinstance(rec, dict) or set(rec) != {"hash", "status", "body"} or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
-            integer(rec["status"], 100, 599)
+        for idem_key, rec in st["idempotency"].items():
+            if not isinstance(idem_key, str) or "\0" not in idem_key: err_validation()
+            caller, _, request_key = idem_key.partition("\0")
+            if not request_key or (caller not in ("feed", "scanner", "ops") and not caller.startswith("team:")): err_validation()
+            if caller.startswith("team:") and caller[5:] not in st["teams"]: err_validation()
+            if not isinstance(rec, dict) or set(rec) != {"hash", "status", "body"} or not isinstance(rec["hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
+            status = integer(rec["status"], 100, 599)
+            response = rec["body"]
+            if not isinstance(response, dict): err_validation()
+            if status >= 400:
+                if set(response) != {"error"} or not isinstance(response["error"], dict) or set(response["error"]) != {"code", "message"} or not isinstance(response["error"]["code"], str) or not isinstance(response["error"]["message"], str): err_validation()
+                continue
+            if status == 201 and set(response) == {"release"}:
+                release = response["release"]
+                if not isinstance(release, dict) or set(release) != {"package", "version", "day"}: err_validation()
+                named(release["package"], NAME_RE); version(release["version"]); integer(release["day"], 0, st["day"])
+                if caller != "feed" or release not in st["releases"] or rec["hash"] != idempotency_hash("POST", "/releases", release): err_validation()
+            elif status == 201 and set(response) == {"advisory"}:
+                advisory = response["advisory"]
+                if not isinstance(advisory, dict) or set(advisory) != {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}: err_validation()
+                stored = st["advisories"].get(advisory["advisory_id"])
+                if stored is None or advisory != dict(stored, exploited_day=None): err_validation()
+                request_body = {k: advisory[k] for k in ("advisory_id", "package", "ranges", "severity", "likelihood")}
+                request_body["day"] = advisory["published_day"]
+                if caller != "feed" or rec["hash"] != idempotency_hash("POST", "/advisories", request_body): err_validation()
+            elif status == 200 and set(response) == {"advisory"}:
+                advisory = response["advisory"]
+                if not isinstance(advisory, dict) or advisory.get("exploited_day") is None or st["advisories"].get(advisory.get("advisory_id")) != advisory: err_validation()
+                exploit_body = {"day": advisory["exploited_day"]}
+                exploit_path = "/advisories/" + advisory["advisory_id"] + "/exploited"
+                if caller != "feed" or rec["hash"] != idempotency_hash("POST", exploit_path, exploit_body): err_validation()
+            elif status == 201 and set(response) == {"plan"}:
+                plan = response["plan"]
+                if not isinstance(plan, dict) or st["plans"].get(str(plan.get("day"))) != plan: err_validation()
+                plan_body = {"day": plan["day"], "slots": plan["slots"]}
+                if caller != "ops" or rec["hash"] != idempotency_hash("POST", "/plans", plan_body): err_validation()
+            elif status == 200 and set(response) == {"token"}:
+                token = response["token"]
+                if not isinstance(token, dict) or set(token) != {"team_id", "day"}: err_validation()
+                if token["team_id"] not in st["teams"] and token["team_id"] not in ("feed", "scanner"): err_validation()
+                integer(token["day"], 0, st["day"])
+                token_path, token_bodies = "/tokens", []
+                if token["team_id"] in st["teams"]:
+                    token_bodies = [{"team_id": token["team_id"], "token": t, "day": token["day"]} for t in st["used_tokens"]]
+                else:
+                    role = token["team_id"]
+                    token_bodies = [{role: True, "token": t, "day": token["day"]} for t in st["used_tokens"]]
+                    token_bodies.extend({"role": role, "token": t, "day": token["day"]} for t in st["used_tokens"])
+                if caller != "ops" or not any(rec["hash"] == idempotency_hash("POST", token_path, b) for b in token_bodies): err_validation()
+            elif status == 200 and set(response) == {"deployment"}:
+                view = response["deployment"]
+                if not isinstance(view, dict) or set(view) != {"deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day"}: err_validation()
+                dep = st["deployments"].get(view["deployment_id"])
+                if dep is None or view["team_id"] != dep["team_id"]: err_validation()
+                integer(view["criticality"], 1, 5)
+                if not any(h["criticality"] == view["criticality"] and h["windows"] == view["windows"] for h in dep["history"]): err_validation()
+                if windows_valid(view["windows"]) != view["windows"]: err_validation()
+                if not isinstance(view["packages"], list): err_validation()
+                prior_package = None
+                for package in view["packages"]:
+                    if not isinstance(package, dict) or set(package) != {"package", "version"}: err_validation()
+                    named(package["package"], NAME_RE); version(package["version"])
+                    if prior_package is not None and package["package"] <= prior_package: err_validation()
+                    prior_package = package["package"]
+                scan_day = view["last_scan_day"]
+                if scan_day is None:
+                    if view["packages"]: err_validation()
+                else:
+                    scan_day = integer(scan_day, 0, st["day"])
+                    if any(release_days.get((x["package"], x["version"]), st["day"] + 1) > scan_day for x in view["packages"]): err_validation()
+                    if dep["last_scan_day"] is None or scan_day > dep["last_scan_day"]: err_validation()
+                path = "/deployments/" + view["deployment_id"]
+                scan_body = None if scan_day is None else {"day": scan_day, "packages": view["packages"]}
+                scan_hash = None
+                change_hashes = set()
+                if scan_body is not None:
+                    scan_hash = idempotency_hash("POST", path + "/scans", scan_body)
+                for hist in dep["history"]:
+                    if hist["criticality"] == view["criticality"] and hist["windows"] == view["windows"]:
+                        change_hashes.add(idempotency_hash("POST", path + "/changes", {"day": hist["day"], "criticality": view["criticality"], "windows": view["windows"]}))
+                        change_hashes.add(idempotency_hash("POST", path + "/changes", {"day": hist["day"], "criticality": view["criticality"]}))
+                        change_hashes.add(idempotency_hash("POST", path + "/changes", {"day": hist["day"], "windows": view["windows"]}))
+                if (caller == "scanner" and rec["hash"] != scan_hash) or (caller == "ops" and rec["hash"] not in change_hashes) or caller not in ("scanner", "ops"): err_validation()
+            else:
+                err_validation()
     except ApiError:
         raise
     except Exception:

@@ -201,6 +201,41 @@ class ServiceTests(unittest.TestCase):
                 _, current = self.call("GET", "/_test/export")
                 self.assertEqual(current["state"], baseline["state"])
 
+    def test_import_rejects_idempotency_success_missing_from_state_atomically(self):
+        self.reset()
+        _, baseline = self.call("GET", "/_test/export")
+        state = copy.deepcopy(baseline["state"])
+        release = {"package": "libz", "version": "1.0.0", "day": 99}
+        request_hash = hashlib.sha256(b"POST\0/releases\0" + app.json_bytes(release)).hexdigest()
+        state["idempotency"]["feed\0k"] = {
+            "hash": request_hash,
+            "status": 201,
+            "body": {"release": release},
+        }
+        forged = {"state": state, "sha256": hashlib.sha256(app.json_bytes(state)).hexdigest()}
+
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, current = self.call("GET", "/_test/export")
+        self.assertEqual(current["state"], baseline["state"])
+
+    def test_import_accepts_service_idempotency_records(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-token", "valid-r1")[0], 201)
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.2.0", "day": 0}, "feed-token", "valid-r2")[0], 201)
+        advisory = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75, "likelihood": 120, "day": 0}
+        self.assertEqual(self.call("POST", "/advisories", advisory, "feed-token", "valid-a1")[0], 201)
+        self.assertEqual(self.call("POST", "/advisories/A1/exploited", {"day": 0}, "feed-token", "valid-x1")[0], 200)
+        scan = {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "valid-s1")[0], 200)
+        change = {"day": 0, "criticality": 4, "windows": [1, 4]}
+        self.assertEqual(self.call("POST", "/deployments/d1/changes", change, "ops-token", "valid-c1")[0], 200)
+        self.assertEqual(self.call("POST", "/tokens", {"feed": True, "token": "feed-new", "day": 0}, "ops-token", "valid-t1")[0], 200)
+        self.assertEqual(self.call("POST", "/plans", {"day": 0, "slots": 1}, "ops-token", "valid-p1")[0], 201)
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-new", "valid-duplicate")[0], 409)
+        _, exported = self.call("GET", "/_test/export")
+        self.assertEqual(self.call("POST", "/_test/reset", {"teams": [], "deployments": [], "feed_token": "f", "scanner_token": "s", "ops_token": "o"})[0], 204)
+        self.assertEqual(self.call("POST", "/_test/import", exported)[0], 204)
+
 
 if __name__ == "__main__":
     unittest.main()

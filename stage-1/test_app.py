@@ -1,3 +1,4 @@
+import copy
 import json
 import hashlib
 import os
@@ -150,6 +151,55 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(current["deployment"]["criticality"], 3)
         _, after = self.call("GET", "/summary", token="ops-token")
         self.assertEqual(after["risk"], 225)
+
+    def test_import_rejects_future_dated_state_records_atomically(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-token", "fd1")[0], 201)
+        advisory = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}], "severity": 75, "likelihood": 120, "day": 0}
+        self.assertEqual(self.call("POST", "/advisories", advisory, "feed-token", "fa1")[0], 201)
+        self.assertEqual(self.call("POST", "/advisories/A1/exploited", {"day": 0}, "feed-token", "fx1")[0], 200)
+        scan = {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "fs1")[0], 200)
+        self.assertEqual(self.call("POST", "/deployments/d1/changes", {"day": 0, "criticality": 3}, "ops-token", "fc1")[0], 200)
+        self.assertEqual(self.call("POST", "/plans", {"day": 0, "slots": 0}, "ops-token", "fp1")[0], 201)
+        _, baseline = self.call("GET", "/_test/export")
+
+        def future_release(state):
+            state["releases"][0]["day"] = 99
+
+        def future_published_advisory(state):
+            state["advisories"]["A1"]["published_day"] = 99
+
+        def future_exploit(state):
+            state["advisories"]["A1"]["exploited_day"] = 99
+
+        def future_scan(state):
+            state["deployments"]["d1"]["last_scan_day"] = 99
+
+        def future_history(state):
+            state["deployments"]["d1"]["history"][-1]["day"] = 99
+
+        def future_plan(state):
+            plan = state["plans"].pop("0")
+            plan["day"] = 99
+            state["plans"]["99"] = plan
+
+        mutations = (
+            ("release day", future_release),
+            ("advisory publication day", future_published_advisory),
+            ("exploited day", future_exploit),
+            ("last scan day", future_scan),
+            ("deployment history day", future_history),
+            ("plan day", future_plan),
+        )
+        for label, mutate in mutations:
+            with self.subTest(label=label):
+                payload = {"state": copy.deepcopy(baseline["state"])}
+                mutate(payload["state"])
+                payload["sha256"] = hashlib.sha256(app.json_bytes(payload["state"])).hexdigest()
+                self.assertEqual(self.call("POST", "/_test/import", payload)[0], 422)
+                _, current = self.call("GET", "/_test/export")
+                self.assertEqual(current["state"], baseline["state"])
 
 
 if __name__ == "__main__":

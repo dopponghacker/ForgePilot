@@ -622,7 +622,7 @@ def validate_export_state(st):
             if dep["deployment_id"] != did or dep["team_id"] not in st["teams"]: err_validation()
             integer(dep["criticality"], 1, 5); windows_valid(dep["windows"])
             if not isinstance(dep["packages"], dict) or not isinstance(dep["history"], list) or not dep["history"]: err_validation()
-            if dep["last_scan_day"] is not None: integer(dep["last_scan_day"], 0)
+            if dep["last_scan_day"] is not None: integer(dep["last_scan_day"], 0, st["day"])
             for p, v in dep["packages"].items(): named(p, NAME_RE); version(v)
             previous_history_day = -1
             for hist in dep["history"]:
@@ -638,7 +638,7 @@ def validate_export_state(st):
         release_days = {}
         for r in st["releases"]:
             if not isinstance(r, dict) or set(r) != {"package", "version", "day"}: err_validation()
-            named(r["package"], NAME_RE); version(r["version"]); integer(r["day"], 0)
+            named(r["package"], NAME_RE); version(r["version"]); integer(r["day"], 0, st["day"])
             k = (r["package"], r["version"])
             if k in releases: err_validation()
             releases.add(k)
@@ -648,8 +648,8 @@ def validate_export_state(st):
             if aid in ids or not isinstance(a, dict) or set(a) != {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}: err_validation()
             ids.add(aid)
             if a["advisory_id"] != aid: err_validation()
-            named(a["package"], NAME_RE); integer(a["severity"], 0, 100); integer(a["likelihood"], 0, 1000); integer(a["published_day"], 0)
-            if a["exploited_day"] is not None: integer(a["exploited_day"], a["published_day"])
+            named(a["package"], NAME_RE); integer(a["severity"], 0, 100); integer(a["likelihood"], 0, 1000); integer(a["published_day"], 0, st["day"])
+            if a["exploited_day"] is not None: integer(a["exploited_day"], a["published_day"], st["day"])
             if not isinstance(a["ranges"], list) or not 1 <= len(a["ranges"]) <= 10: err_validation()
             for rg in a["ranges"]:
                 if set(rg) != {"introduced", "fixed"}: err_validation()
@@ -685,7 +685,7 @@ def validate_export_state(st):
                     expected_active.add((did, aid))
         if active_pairs != expected_active: err_validation()
         for d, p in st["plans"].items():
-            integer(int(d), 0)
+            integer(int(d), 0, st["day"])
             if not isinstance(p, dict) or set(p) != {"day", "slots", "upgrades"} or p["day"] != int(d): err_validation()
             integer(p["slots"], 0, 1000)
             if not isinstance(p["upgrades"], list) or len(p["upgrades"]) > p["slots"]: err_validation()

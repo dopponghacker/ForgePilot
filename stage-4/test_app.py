@@ -398,8 +398,15 @@ class ServiceTests(unittest.TestCase):
 
         self.reset()
         self.assertEqual(self.call("POST", "/_test/import", stage3)[0], 204)
-        self.assertEqual(self.call("GET", "/summary?as_of=1", token="ops-token")[0], 200)
+        stale_scan = self.call("POST", "/deployments/d1/scans", {"day": 1, "packages": []}, "scanner-token", "legacy-stale-scan")
+        self.assertEqual((stale_scan[0], stale_scan[1]["error"]["code"]), (409, "stale_time"))
+        self.assertEqual(self.call("GET", "/summary?as_of=1", token="ops-token")[0], 422)
+        self.assertEqual(self.call("GET", "/summary?as_of=1&known=1", token="ops-token")[0], 422)
+        self.assertEqual(self.call("GET", "/exposures?as_of=1&known=1", token="ops-token")[0], 422)
         self.assertEqual(self.call("GET", "/summary?as_of=2", token="ops-token")[0], 200)
+        _, stage4 = self.call("GET", "/_test/export")
+        self.assertEqual(self.call("POST", "/_test/import", stage4)[0], 204)
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", {"day": 1, "packages": []}, "scanner-token", "legacy-stale-scan"), stale_scan)
         self.assertEqual(self.call("POST", "/releases", body, "feed-token", "legacy-release"), original_response)
 
     def test_stage3_import_then_stage4_revision_reexports_valid_history(self):

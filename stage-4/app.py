@@ -1120,7 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
         page = rows[:limit]
         self.respond(200, {"exposures": [exposure_view(s, e) for e in page], "has_more": len(rows) > limit})
 
-    def mutate(self, route, caller, ids, b, s):
+    def mutate(self, route, caller, ids, b, s, enforce_import_floor=True):
         if route == "release":
             b = obj(b, {"ecosystem", "package", "version", "day", "requires"}, {"package", "version", "day"})
             eco = ecosystem(b.get("ecosystem")); p = named(b["package"], NAME_RE); v = string(b["version"]); version(v, eco); d = integer(b["day"], 0)
@@ -1201,6 +1201,8 @@ class Handler(BaseHTTPRequestHandler):
                 key = package_key(eco, p)
                 if key in pkgs: err_validation()
                 pkgs[key] = v
+            if enforce_import_floor and d < s.get("as_of_floor", 0):
+                fail(409, "stale_time", "The request day is earlier than the highest accepted day.")
             if d < s["day"] - 14: fail(409, "stale_time", "The scan is more than 14 days behind the highest accepted day.")
             if any(not any(r.get("ecosystem", "plain") == k.split("\0", 1)[0] and r["package"] == k.split("\0", 1)[1] and version(r["version"], r.get("ecosystem", "plain")) == version(v, k.split("\0", 1)[0]) for r in s["releases"]) for k, v in pkgs.items()):
                 fail(409, "unknown_release", "A package version has not been released.")
@@ -1321,6 +1323,9 @@ def upgrade_stage3_state(old):
         err_validation()
     upgraded = deepcopy(old)
     upgraded["format"] = 4
+    # A Stage 3 import starts a new service history at its current highest day.
+    # Preserve any existing floor while preventing reads/scans before the import.
+    upgraded["as_of_floor"] = max(upgraded.get("as_of_floor", 0), upgraded["day"])
     upgraded.setdefault("advisory_history", {})
     upgraded.setdefault("acceptances", [])
     sequence_by_scan = {}
@@ -1510,7 +1515,18 @@ def replay_import_history(st, records, through_day=None):
             continue
         trial = deepcopy(replay)
         try:
-            status, response = Handler.mutate(None, route, caller, ids, request["body"], trial)
+            if (route == "scan" and record["status"] == 409
+                    and record["body"].get("error", {}).get("code") == "stale_time"
+                    and isinstance(day, int) and not isinstance(day, bool)
+                    and day < replay.get("as_of_floor", 0)):
+                # Imported-history floor refusals are replayed as refusals even though
+                # reconstructing pre-import scans must temporarily ignore that floor.
+                status = 409
+                response = {"error": {"code": "stale_time",
+                                      "message": "The request day is earlier than the highest accepted day."}}
+            else:
+                status, response = Handler.mutate(None, route, caller, ids, request["body"], trial,
+                                                  enforce_import_floor=False)
         except ApiError as error:
             status, response = error.status, {"error": {"code": error.code, "message": error.message}}
         if route == "plan" and status == record["status"] == 201 and day <= replay.get("as_of_floor", 0):

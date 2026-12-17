@@ -185,7 +185,8 @@ def idempotency_hash(method, path, body):
 
 
 def fresh_state():
-    return {"format": 4, "day": 0, "as_of_floor": 0, "teams": {}, "deployments": {}, "role_tokens": {},
+    return {"format": 4, "day": 0, "as_of_floor": 0, "import_floor_sequence": 0,
+            "teams": {}, "deployments": {}, "role_tokens": {},
             "used_tokens": [], "releases": [], "advisories": {}, "exposures": [],
             "plans": {}, "idempotency": {}, "sequence": 0, "yanks": [], "freezes": [],
             "advisory_history": {}, "acceptances": []}
@@ -1326,6 +1327,9 @@ def upgrade_stage3_state(old):
     # A Stage 3 import starts a new service history at its current highest day.
     # Preserve any existing floor while preventing reads/scans before the import.
     upgraded["as_of_floor"] = max(upgraded.get("as_of_floor", 0), upgraded["day"])
+    # Requests already present in a validated Stage 3 export belong to its
+    # pre-import history. New Stage 4 requests must obey the imported floor.
+    upgraded["import_floor_sequence"] = upgraded["sequence"]
     upgraded.setdefault("advisory_history", {})
     upgraded.setdefault("acceptances", [])
     sequence_by_scan = {}
@@ -1446,6 +1450,8 @@ def replay_import_history(st, records, through_day=None):
     replay = fresh_state()
     replay["teams"] = deepcopy(st["teams"])
     replay["as_of_floor"] = st.get("as_of_floor", 0)
+    import_floor_sequence = st.get("import_floor_sequence", 0)
+    replay["import_floor_sequence"] = import_floor_sequence
     # Token issuance is stateful too. Recover the initial token set by removing
     # every successful issuance from used_tokens, then seed unmodified targets
     # from their final values and assign the remaining initial tokens to targets
@@ -1515,7 +1521,7 @@ def replay_import_history(st, records, through_day=None):
             continue
         trial = deepcopy(replay)
         try:
-            if (route == "scan" and record["status"] == 409
+            if (sequence > import_floor_sequence and route == "scan" and record["status"] == 409
                     and record["body"].get("error", {}).get("code") == "stale_time"
                     and isinstance(day, int) and not isinstance(day, bool)
                     and day < replay.get("as_of_floor", 0)):
@@ -1525,8 +1531,9 @@ def replay_import_history(st, records, through_day=None):
                 response = {"error": {"code": "stale_time",
                                       "message": "The request day is earlier than the highest accepted day."}}
             else:
-                status, response = Handler.mutate(None, route, caller, ids, request["body"], trial,
-                                                  enforce_import_floor=False)
+                status, response = Handler.mutate(
+                    None, route, caller, ids, request["body"], trial,
+                    enforce_import_floor=sequence > import_floor_sequence)
         except ApiError as error:
             status, response = error.status, {"error": {"code": error.code, "message": error.message}}
         if route == "plan" and status == record["status"] == 201 and day <= replay.get("as_of_floor", 0):
@@ -1557,7 +1564,7 @@ def replay_import_history(st, records, through_day=None):
 
     for name in ("day", "teams", "deployments", "role_tokens", "releases", "advisories",
                  "exposures", "plans", "used_tokens", "sequence", "yanks", "freezes",
-                 "advisory_history", "acceptances"):
+                 "advisory_history", "acceptances", "import_floor_sequence"):
         if replay[name] != st[name]:
             err_validation()
 
@@ -1699,6 +1706,7 @@ def validate_export_state(st):
                     expected_advisory_history[aid] = history
                 if st.get("advisory_history") != expected_advisory_history: err_validation()
                 old = deepcopy(st); old["format"] = 3
+                old.pop("import_floor_sequence", None)
                 old.pop("advisory_history", None); old.pop("acceptances", None)
                 for dep in old["deployments"].values():
                     for scan in dep["scan_history"]: scan.pop("sequence", None)
@@ -1716,6 +1724,7 @@ def validate_export_state(st):
         if not isinstance(st, dict) or set(st) != set(fresh_state()) or st.get("format") != 4: err_validation()
         day = integer(st.get("day"), 0)
         integer(st.get("as_of_floor"), 0, day)
+        integer(st.get("import_floor_sequence"), 0, st.get("sequence", 0))
         for name, typ in (("teams", dict), ("deployments", dict), ("role_tokens", dict), ("releases", list),
                           ("advisories", dict), ("exposures", list), ("plans", dict), ("idempotency", dict),
                           ("used_tokens", list), ("yanks", list), ("freezes", list)):

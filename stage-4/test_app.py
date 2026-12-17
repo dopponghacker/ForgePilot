@@ -393,6 +393,7 @@ class ServiceTests(unittest.TestCase):
         stage3["state"]["format"] = 3
         stage3["state"].pop("advisory_history", None)
         stage3["state"].pop("acceptances", None)
+        stage3["state"].pop("import_floor_sequence", None)
         stage3["sha256"] = hashlib.sha256(app.json_bytes(stage3["state"])).hexdigest()
         app.validate_export_state(app.upgrade_stage3_state(stage3["state"]))
 
@@ -409,6 +410,44 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/deployments/d1/scans", {"day": 1, "packages": []}, "scanner-token", "legacy-stale-scan"), stale_scan)
         self.assertEqual(self.call("POST", "/releases", body, "feed-token", "legacy-release"), original_response)
 
+    def test_stage3_import_rejects_forged_successful_underfloor_scan_history(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {
+            "package": "libz", "version": "1.0.0", "day": 2}, "feed-token", "floor-release")[0], 201)
+        _, stage3 = self.call("GET", "/_test/export")
+        stage3 = json.loads(json.dumps(stage3))
+        stage3["format"] = "exposure-stage-3"
+        stage3["state"]["format"] = 3
+        stage3["state"].pop("advisory_history", None)
+        stage3["state"].pop("acceptances", None)
+        stage3["state"].pop("import_floor_sequence", None)
+        stage3["sha256"] = hashlib.sha256(app.json_bytes(stage3["state"])).hexdigest()
+
+        self.reset()
+        self.assertEqual(self.call("POST", "/_test/import", stage3)[0], 204)
+        _, before = self.call("GET", "/_test/export")
+        forged = json.loads(json.dumps(before))
+        state = forged["state"]
+        path = "/deployments/d1/scans"
+        body = {"day": 1, "packages": []}
+        route, ids, _, _ = app.Handler.route(None, path, "POST")
+        status, response = app.Handler.mutate(
+            None, route, "scanner", ids, body, state, enforce_import_floor=False)
+        self.assertEqual(status, 200)
+        sequence = state["sequence"] + 1
+        key = "scanner\0forged-underfloor-scan"
+        state["sequence"] = sequence
+        state["idempotency"][key] = {
+            "hash": app.idempotency_hash("POST", path, body), "status": status,
+            "body": response, "request": {"method": "POST", "path": path, "body": body},
+            "sequence": sequence,
+        }
+        forged["sha256"] = hashlib.sha256(app.json_bytes(state)).hexdigest()
+
+        self.assertEqual(self.call("POST", "/_test/import", forged)[0], 422)
+        _, after = self.call("GET", "/_test/export")
+        self.assertEqual(after["state"], before["state"])
+
     def test_stage3_import_then_stage4_revision_reexports_valid_history(self):
         self.reset()
         self.release("plain", "libz", "1.0.0", "s3r1")
@@ -419,6 +458,7 @@ class ServiceTests(unittest.TestCase):
         stage3 = json.loads(json.dumps(document))
         stage3["format"] = "exposure-stage-3"; stage3["state"]["format"] = 3
         stage3["state"].pop("advisory_history", None); stage3["state"].pop("acceptances", None)
+        stage3["state"].pop("import_floor_sequence", None)
         for dep in stage3["state"]["deployments"].values():
             for scan in dep["scan_history"]: scan.pop("sequence", None)
         for advisory in stage3["state"]["advisories"].values():

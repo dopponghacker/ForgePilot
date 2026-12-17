@@ -1,0 +1,108 @@
+import json
+import hashlib
+import os
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+TMP = tempfile.TemporaryDirectory()
+os.environ["EXPOSURE_DB"] = os.path.join(TMP.name, "state.sqlite3")
+import app
+
+
+class ServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        app.STORE = app.Store()
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = "http://127.0.0.1:%d" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        TMP.cleanup()
+
+    def call(self, method, path, body=None, token=None, key=None):
+        data = None if body is None else json.dumps(body).encode()
+        headers = {}
+        if body is not None: headers["Content-Type"] = "application/json"
+        if token: headers["Authorization"] = "Bearer " + token
+        if key: headers["Idempotency-Key"] = key
+        req = Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=2) as resp:
+                return resp.status, json.loads(resp.read()) if resp.headers.get("Content-Length") != "0" else None
+        except Exception as e:
+            if hasattr(e, "code"):
+                payload = e.read()
+                e.close()
+                return e.code, json.loads(payload) if payload else None
+            raise
+
+    def reset(self):
+        status, _ = self.call("POST", "/_test/reset", {
+            "teams": [{"team_id": "t1", "token": "team-token"}],
+            "deployments": [{"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 3]}],
+            "feed_token": "feed-token", "scanner_token": "scanner-token", "ops_token": "ops-token"})
+        self.assertEqual(status, 204)
+
+    def test_exposure_plan_and_summary(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-token", "r1")[0], 201)
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.2.0", "day": 0}, "feed-token", "r2")[0], 201)
+        a = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75, "likelihood": 120, "day": 1}
+        self.assertEqual(self.call("POST", "/advisories", a, "feed-token", "a1")[0], 201)
+        scan = {"day": 2, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "s1")[0], 200)
+        _, exposures = self.call("GET", "/exposures", token="team-token")
+        self.assertEqual(exposures["exposures"][0]["fix_by"], 32)
+        status, plan = self.call("POST", "/plans", {"day": 3, "slots": 1}, "ops-token", "p1")
+        self.assertEqual(status, 201)
+        self.assertEqual(plan["plan"]["upgrades"], [{"deployment_id": "d1", "package": "libz", "version": "1.2.0"}])
+        _, summary = self.call("GET", "/summary", token="ops-token")
+        self.assertEqual(summary["open_exposures"], 1)
+        self.assertEqual(summary["risk"], 225)
+
+    def test_idempotency_survives_store_restart_and_stale_retry(self):
+        self.reset()
+        body = {"package": "libz", "version": "1.0.0", "day": 5}
+        first = self.call("POST", "/releases", body, "feed-token", "persist-key")
+        app.STORE = app.Store()
+        replay = self.call("POST", "/releases", body, "feed-token", "persist-key")
+        self.assertEqual(first, replay)
+        self.assertEqual(self.call("POST", "/releases", {}, "feed-token", "persist-key")[0], 422)
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "2.0.0", "day": 5}, "feed-token", "persist-key")[0], 409)
+        stale = self.call("POST", "/releases", {"package": "libz", "version": "2.0.0", "day": 4}, "feed-token", "stale-key")
+        self.assertEqual(stale[0], 409)
+        self.assertEqual(self.call("POST", "/releases", body, "feed-token", "persist-key"), first)
+
+    def test_error_order_role_body_and_id(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/deployments/missing/scans", {}, "team-token", "k")[0], 403)
+        self.assertEqual(self.call("POST", "/deployments/missing/scans", {}, "scanner-token", "k")[0], 404)
+        self.assertEqual(self.call("POST", "/releases", {}, "feed-token", "k")[0], 422)
+
+    def test_export_import_round_trip(self):
+        self.reset()
+        status, exported = self.call("GET", "/_test/export")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("POST", "/_test/reset", {"teams": [], "deployments": [], "feed_token": "f", "scanner_token": "s", "ops_token": "o"})[0], 204)
+        self.assertEqual(self.call("POST", "/_test/import", exported)[0], 204)
+        self.assertEqual(self.call("GET", "/health")[0], 200)
+
+    def test_malformed_import_is_rejected_without_replacing_state(self):
+        self.reset()
+        _, exported = self.call("GET", "/_test/export")
+        exported["state"]["deployments"] = []
+        exported["sha256"] = hashlib.sha256(app.json_bytes(exported["state"])).hexdigest()
+        self.assertEqual(self.call("POST", "/_test/import", exported)[0], 422)
+        self.assertEqual(self.call("GET", "/deployments/d1", token="team-token")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

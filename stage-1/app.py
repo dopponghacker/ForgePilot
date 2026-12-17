@@ -75,7 +75,7 @@ def idempotency_hash(method, path, body):
 def fresh_state():
     return {"format": 1, "day": 0, "teams": {}, "deployments": {}, "role_tokens": {},
             "used_tokens": [], "releases": [], "advisories": {}, "exposures": [],
-            "plans": {}, "idempotency": {}}
+            "plans": {}, "idempotency": {}, "sequence": 0}
 
 
 class Store:
@@ -333,9 +333,11 @@ class Handler(BaseHTTPRequestHandler):
                 if status in (200, 201) and isinstance(body, dict) and isinstance(body.get("day"), int) and not isinstance(body.get("day"), bool):
                     state["day"] = max(state["day"], body["day"])
                 if idem_key:
+                    state["sequence"] += 1
                     state["idempotency"][idem_key] = {
                         "hash": req_hash, "status": status, "body": response,
                         "request": {"method": method, "path": path, "body": body},
+                        "sequence": state["sequence"],
                     }
                 reply = (status, response)
         self.respond(*reply)
@@ -696,12 +698,30 @@ def validate_export_state(st):
             if not isinstance(p, dict) or set(p) != {"day", "slots", "upgrades"} or p["day"] != int(d): err_validation()
             integer(p["slots"], 0, 1000)
             if not isinstance(p["upgrades"], list) or len(p["upgrades"]) > p["slots"]: err_validation()
-        for idem_key, rec in st["idempotency"].items():
+        sequence_limit = integer(st["sequence"], 0)
+        records = list(st["idempotency"].items())
+        for _, rec in records:
+            if not isinstance(rec, dict): err_validation()
+            integer(rec.get("sequence"), 1, sequence_limit)
+        records.sort(key=lambda item: item[1]["sequence"])
+        release_sequences = {}
+        for _, rec in records:
+            response = rec.get("body")
+            if rec.get("status") == 201 and isinstance(response, dict) and set(response) == {"release"}:
+                release = response["release"]
+                if isinstance(release, dict) and set(release) == {"package", "version", "day"}:
+                    release_sequences.setdefault((release["package"], release["version"]), []).append(rec["sequence"])
+        expected_sequence = 1
+        accepted_day = 0
+        for idem_key, rec in records:
             if not isinstance(idem_key, str) or "\0" not in idem_key: err_validation()
             caller, _, request_key = idem_key.partition("\0")
             if not request_key or (caller not in ("feed", "scanner", "ops") and not caller.startswith("team:")): err_validation()
             if caller.startswith("team:") and caller[5:] not in st["teams"]: err_validation()
-            if not isinstance(rec, dict) or set(rec) != {"hash", "status", "body", "request"} or not isinstance(rec["hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
+            if set(rec) != {"hash", "status", "body", "request", "sequence"} or not isinstance(rec["hash"], str) or not re.fullmatch(r"[0-9a-f]{64}", rec["hash"]): err_validation()
+            if rec["sequence"] != expected_sequence: err_validation()
+            current_sequence = expected_sequence
+            expected_sequence += 1
             status = integer(rec["status"], 100, 599)
             response = rec["body"]
             if not isinstance(response, dict): err_validation()
@@ -713,6 +733,22 @@ def validate_export_state(st):
             Handler.validate_body(None, route, request["body"])
             if status >= 400:
                 if set(response) != {"error"} or not isinstance(response["error"], dict) or set(response["error"]) != {"code", "message"} or not isinstance(response["error"]["code"], str) or not isinstance(response["error"]["message"], str): err_validation()
+                error = response["error"]
+                if error["code"] == "stale_time":
+                    day = request["body"].get("day")
+                    if status != 409 or error["message"] != "The request day is earlier than the highest accepted day." or not isinstance(day, int) or isinstance(day, bool) or day >= accepted_day: err_validation()
+                    continue
+                if route == "scan" and error["code"] == "unknown_release":
+                    if status != 409 or error["message"] != "A package version has not been released.": err_validation()
+                    day = request["body"]["day"]
+                    if day < accepted_day: err_validation()
+                    was_missing = any(
+                        not any(r["package"] == x["package"] and r["version"] == x["version"] for r in st["releases"])
+                        or any(seq > current_sequence for seq in release_sequences.get((x["package"], x["version"]), []))
+                        for x in request["body"]["packages"]
+                    )
+                    if was_missing: continue
+                    err_validation()
                 try:
                     Handler.mutate(None, route, caller, path_ids, request["body"], st)
                 except ApiError as e:
@@ -797,6 +833,12 @@ def validate_export_state(st):
                 if (caller == "scanner" and rec["hash"] != scan_hash) or (caller == "ops" and rec["hash"] not in change_hashes) or caller not in ("scanner", "ops"): err_validation()
             else:
                 err_validation()
+            if status in (200, 201):
+                body_day = request["body"].get("day")
+                if isinstance(body_day, int) and not isinstance(body_day, bool):
+                    accepted_day = max(accepted_day, body_day)
+        if expected_sequence != sequence_limit + 1 or accepted_day != st["day"]:
+            err_validation()
     except ApiError:
         raise
     except Exception:

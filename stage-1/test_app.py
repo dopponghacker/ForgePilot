@@ -223,11 +223,13 @@ class ServiceTests(unittest.TestCase):
         _, baseline = self.call("GET", "/_test/export")
         state = copy.deepcopy(baseline["state"])
         release = {"package": "libz", "version": "1.0.0", "day": 0}
+        state["sequence"] = 1
         state["idempotency"]["feed\0k"] = {
             "hash": hashlib.sha256(b"POST\0/releases\0" + app.json_bytes(release)).hexdigest(),
             "status": 409,
             "body": {"error": {"code": "stale_time", "message": "The request day is earlier than the highest accepted day."}},
             "request": {"method": "POST", "path": "/releases", "body": release},
+            "sequence": 1,
         }
         forged = {"state": state, "sha256": hashlib.sha256(app.json_bytes(state)).hexdigest()}
 
@@ -237,6 +239,8 @@ class ServiceTests(unittest.TestCase):
 
     def test_import_accepts_service_idempotency_records(self):
         self.reset()
+        missing_scan = {"day": 0, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", missing_scan, "scanner-token", "valid-missing-release")[0], 409)
         self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 0}, "feed-token", "valid-r1")[0], 201)
         self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.2.0", "day": 0}, "feed-token", "valid-r2")[0], 201)
         advisory = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "1.2.0"}], "severity": 75, "likelihood": 120, "day": 0}
@@ -252,6 +256,7 @@ class ServiceTests(unittest.TestCase):
         _, exported = self.call("GET", "/_test/export")
         self.assertEqual(self.call("POST", "/_test/reset", {"teams": [], "deployments": [], "feed_token": "f", "scanner_token": "s", "ops_token": "o"})[0], 204)
         self.assertEqual(self.call("POST", "/_test/import", exported)[0], 204)
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", missing_scan, "scanner-token", "valid-missing-release")[0], 409)
 
 
 if __name__ == "__main__":

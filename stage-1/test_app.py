@@ -128,6 +128,29 @@ class ServiceTests(unittest.TestCase):
                 self.assertEqual(exposure["fix_by"], 36)
                 self.assertEqual(exposure["opened_day"], 6)
 
+    def test_import_rejects_future_or_inconsistent_deployment_history_atomically(self):
+        self.reset()
+        self.assertEqual(self.call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 6}, "feed-token", "hr1")[0], 201)
+        advisory = {"advisory_id": "A1", "package": "libz", "ranges": [{"introduced": "1.0.0", "fixed": "2.0.0"}], "severity": 75, "likelihood": 120, "day": 6}
+        self.assertEqual(self.call("POST", "/advisories", advisory, "feed-token", "ha1")[0], 201)
+        scan = {"day": 6, "packages": [{"package": "libz", "version": "1.0.0"}]}
+        self.assertEqual(self.call("POST", "/deployments/d1/scans", scan, "scanner-token", "hs1")[0], 200)
+        _, before = self.call("GET", "/summary", token="ops-token")
+        self.assertEqual(before["risk"], 225)
+
+        _, exported = self.call("GET", "/_test/export")
+        deployment = exported["state"]["deployments"]["d1"]
+        deployment["history"][0]["day"] = 99
+        deployment["history"][0]["criticality"] = 5
+        deployment["criticality"] = 5
+        exported["sha256"] = hashlib.sha256(app.json_bytes(exported["state"])).hexdigest()
+
+        self.assertEqual(self.call("POST", "/_test/import", exported)[0], 422)
+        _, current = self.call("GET", "/deployments/d1", token="team-token")
+        self.assertEqual(current["deployment"]["criticality"], 3)
+        _, after = self.call("GET", "/summary", token="ops-token")
+        self.assertEqual(after["risk"], 225)
+
 
 if __name__ == "__main__":
     unittest.main()

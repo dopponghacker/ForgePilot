@@ -122,6 +122,11 @@ class Transaction:
 STORE = None
 
 
+class ExposureHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def inside(v, ranges):
     for r in ranges:
         lo = version(r["introduced"]) if r["introduced"] is not None else None
@@ -619,9 +624,16 @@ def validate_export_state(st):
             if not isinstance(dep["packages"], dict) or not isinstance(dep["history"], list) or not dep["history"]: err_validation()
             if dep["last_scan_day"] is not None: integer(dep["last_scan_day"], 0)
             for p, v in dep["packages"].items(): named(p, NAME_RE); version(v)
+            previous_history_day = -1
             for hist in dep["history"]:
                 if set(hist) != {"day", "criticality", "windows"}: err_validation()
-                integer(hist["day"], 0); integer(hist["criticality"], 1, 5); windows_valid(hist["windows"])
+                history_day = integer(hist["day"], 0, st["day"])
+                integer(hist["criticality"], 1, 5); windows_valid(hist["windows"])
+                if history_day < previous_history_day: err_validation()
+                previous_history_day = history_day
+            if dep["history"][0]["day"] != 0: err_validation()
+            latest = dep["history"][-1]
+            if latest["criticality"] != dep["criticality"] or latest["windows"] != dep["windows"]: err_validation()
         releases = set()
         release_days = {}
         for r in st["releases"]:
@@ -691,8 +703,7 @@ def main():
     STORE = Store()
     port = int(os.environ.get("PORT", "8080"))
     if port < 1 or port > 65535: raise SystemExit("PORT must be 1..65535")
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    server.daemon_threads = True
+    server = ExposureHTTPServer(("0.0.0.0", port), Handler)
     server.serve_forever()
 
 

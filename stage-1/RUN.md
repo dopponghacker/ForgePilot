@@ -16,3 +16,13 @@ To run the project-owned checks from `stage-1/` with Python 3.11 or newer:
 ```sh
 python -m unittest -v test_app.py
 ```
+
+To exercise the 50-request summary workload against a disposable running instance, start the
+container with the resource limits used for verification and run this from `stage-1/`:
+
+```sh
+docker run --rm --cpus=2 --memory=3g -e PORT=8080 -p 8080:8080 exposure-stage1
+STAGE1_BASE_URL=http://localhost:8080 python concurrency_check.py
+```
+
+The concurrency check uses the test reset endpoint, so run it only against a disposable instance.
